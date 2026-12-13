@@ -4,22 +4,25 @@ from pathlib import Path
 import json
 from typing import Dict, List, Optional
 
-
 RUTA_DATOS = Path("biblioteca_datos.json")
 
 
 def fecha_actual_str() -> str:
+    # Devuelve la fecha y hora actuales formateadas para registros
     return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
+# --- Modelos de datos ---
+
 @dataclass
 class Libro:
+    # Representa un libro del catálogo y su estado de préstamo
     isbn: str
     titulo: str
     autor: str
     genero: str
     anio: int
-    estado: str = "Disponible"  # "Disponible" o "Prestado"
+    estado: str = "Disponible"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -38,6 +41,7 @@ class Libro:
 
 @dataclass
 class RegistroPrestamo:
+    # Guarda un préstamo y su fecha de devolución (None si sigue activo)
     isbn: str
     titulo: str
     fecha_prestamo: str
@@ -63,6 +67,7 @@ class RegistroPrestamo:
 
 @dataclass
 class Usuario:
+    # Representa un usuario y el historial de sus préstamos
     documento: str
     nombre: str
     correo: str
@@ -70,6 +75,7 @@ class Usuario:
     historial: List[RegistroPrestamo] = field(default_factory=list)
 
     def prestamos_activos(self) -> List[RegistroPrestamo]:
+        # Retorna solo los préstamos aún no devueltos
         return [reg for reg in self.historial if reg.activo]
 
     def to_dict(self) -> dict:
@@ -98,7 +104,10 @@ class Usuario:
         )
 
 
+# --- Gestor principal ---
+
 class GestorBiblioteca:
+    # Administra libros, usuarios, préstamos y persistencia en JSON
     def __init__(self, archivo_datos: Path = RUTA_DATOS) -> None:
         self.archivo_datos = archivo_datos
         self.libros: List[Libro] = []
@@ -106,6 +115,7 @@ class GestorBiblioteca:
         self.cargar_datos()
 
     def cargar_datos(self) -> None:
+        # Carga libros y usuarios desde JSON; inicia vacío si no existe o falla
         if not self.archivo_datos.exists():
             self.libros = []
             self.usuarios = []
@@ -135,6 +145,7 @@ class GestorBiblioteca:
             self.usuarios = []
 
     def guardar_datos(self) -> None:
+        # Guarda el estado actual de libros y usuarios en disco
         payload: Dict[str, list] = {
             "libros": [libro.to_dict() for libro in self.libros],
             "usuarios": [usuario.to_dict() for usuario in self.usuarios],
@@ -142,18 +153,34 @@ class GestorBiblioteca:
         with self.archivo_datos.open("w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    # --- Gestión de libros ---
+    # -- Libros --
+
+    def _buscar_isbn_recursivo(
+        self, libros_ordenados: List[Libro], objetivo: str, izq: int, der: int
+    ) -> Optional[Libro]:
+        # [FUNCIÓN RECURSIVA] Búsqueda binaria recursiva sobre libros ordenados por ISBN
+        if izq > der:
+            return None
+        medio = (izq + der) // 2
+        actual = libros_ordenados[medio].isbn.lower()
+        if actual == objetivo:
+            return libros_ordenados[medio]
+        if objetivo < actual:
+            return self._buscar_isbn_recursivo(libros_ordenados, objetivo, izq, medio - 1)
+        return self._buscar_isbn_recursivo(libros_ordenados, objetivo, medio + 1, der)
 
     def buscar_libro_por_isbn(self, isbn: str) -> Optional[Libro]:
+        # Ordena por ISBN y delega la búsqueda a la función recursiva
         isbn_limpio = isbn.strip().lower()
-        for libro in self.libros:
-            if libro.isbn.lower() == isbn_limpio:
-                return libro
-        return None
+        if not isbn_limpio or not self.libros:
+            return None
+        ordenados = sorted(self.libros, key=lambda l: l.isbn.lower())
+        return self._buscar_isbn_recursivo(ordenados, isbn_limpio, 0, len(ordenados) - 1)
 
     def agregar_libro(
         self, isbn: str, titulo: str, autor: str, genero: str, anio: int
     ) -> bool:
+        # Registra un libro nuevo si el ISBN no está repetido
         if self.buscar_libro_por_isbn(isbn) is not None:
             return False
         libro = Libro(
@@ -169,6 +196,7 @@ class GestorBiblioteca:
         return True
 
     def buscar_libros(self, criterio: str, termino: str) -> List[Libro]:
+        # Filtra libros según el criterio indicado (isbn, titulo, autor, genero o estado)
         termino_limpio = termino.strip().lower()
         if not termino_limpio:
             return []
@@ -187,6 +215,51 @@ class GestorBiblioteca:
                 resultados.append(libro)
         return resultados
 
+    def buscar_por_palabra_clave(self, palabra: str) -> List[Libro]:
+        # Busca coincidencias en todos los campos textuales del libro
+        clave = palabra.strip().lower()
+        if not clave:
+            return []
+        return [
+            libro for libro in self.libros
+            if clave in libro.isbn.lower()
+            or clave in libro.titulo.lower()
+            or clave in libro.autor.lower()
+            or clave in libro.genero.lower()
+            or clave in libro.estado.lower()
+        ]
+
+    def filtrar_por_rango_anios(self, anio_min: int, anio_max: int) -> List[Libro]:
+        # Devuelve libros publicados entre anio_min y anio_max (inclusive)
+        if anio_min > anio_max:
+            anio_min, anio_max = anio_max, anio_min
+        return [libro for libro in self.libros if anio_min <= libro.anio <= anio_max]
+
+    def ordenar_catalogo(self, campo: str = "titulo", descendente: bool = False) -> List[Libro]:
+        # Retorna una copia ordenada por título, autor, año o estado
+        claves = {
+            "titulo": lambda l: l.titulo.lower(),
+            "autor": lambda l: l.autor.lower(),
+            "anio": lambda l: l.anio,
+            "estado": lambda l: l.estado.lower(),
+        }
+        llave = claves.get(campo.lower(), claves["titulo"])
+        return sorted(self.libros, key=llave, reverse=descendente)
+
+    def obtener_resumen(self) -> Dict[str, int]:
+        # Calcula totales generales de libros, usuarios y préstamos activos
+        total_libros = len(self.libros)
+        disponibles = sum(1 for l in self.libros if l.estado.lower() == "disponible")
+        prestados = sum(1 for l in self.libros if l.estado.lower() == "prestado")
+        prestamos_activos = sum(len(u.prestamos_activos()) for u in self.usuarios)
+        return {
+            "total_libros": total_libros,
+            "disponibles": disponibles,
+            "prestados": prestados,
+            "total_usuarios": len(self.usuarios),
+            "prestamos_activos": prestamos_activos,
+        }
+
     def actualizar_libro(
         self,
         isbn: str,
@@ -195,6 +268,7 @@ class GestorBiblioteca:
         genero: Optional[str] = None,
         anio: Optional[int] = None,
     ) -> bool:
+        # Actualiza únicamente los campos enviados y guarda los cambios
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False
@@ -210,6 +284,7 @@ class GestorBiblioteca:
         return True
 
     def eliminar_libro(self, isbn: str) -> bool:
+        # Elimina un libro solo si existe y no está prestado
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False
@@ -219,9 +294,10 @@ class GestorBiblioteca:
         self.guardar_datos()
         return True
 
-    # --- Gestión de usuarios ---
+    # -- Usuarios --
 
     def buscar_usuario_por_documento(self, documento: str) -> Optional[Usuario]:
+        # Busca un usuario por su documento de identidad
         doc_limpio = documento.strip().lower()
         for usuario in self.usuarios:
             if usuario.documento.lower() == doc_limpio:
@@ -231,6 +307,7 @@ class GestorBiblioteca:
     def registrar_usuario(
         self, documento: str, nombre: str, correo: str, contacto: str
     ) -> bool:
+        # Registra un usuario nuevo si no existe otro con el mismo documento
         if self.buscar_usuario_por_documento(documento) is not None:
             return False
         usuario = Usuario(
@@ -244,9 +321,10 @@ class GestorBiblioteca:
         self.guardar_datos()
         return True
 
-    # --- Préstamos y devoluciones ---
+    # -- Préstamos y devoluciones --
 
     def prestar_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
+        # Asigna un libro disponible a un usuario y registra el préstamo
         usuario = self.buscar_usuario_por_documento(documento)
         if usuario is None:
             return False, "No existe un usuario registrado con ese documento."
@@ -270,6 +348,7 @@ class GestorBiblioteca:
         return True, f"Préstamo registrado: '{libro.titulo}' asignado a {usuario.nombre}."
 
     def devolver_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
+        # Cierra el préstamo activo del usuario y marca el libro como disponible
         usuario = self.buscar_usuario_por_documento(documento)
         if usuario is None:
             return False, "No existe un usuario registrado con ese documento."
@@ -294,10 +373,10 @@ class GestorBiblioteca:
         return True, f"Devolución registrada: '{libro.titulo}' ahora está Disponible."
 
 
-# --- Funciones auxiliares de consola ---
-
+# --- Entrada y salida por consola ---
 
 def leer_texto_no_vacio(mensaje: str) -> str:
+    # Solicita texto obligatorio hasta recibir un valor no vacío
     while True:
         valor = input(mensaje).strip()
         if valor:
@@ -306,11 +385,13 @@ def leer_texto_no_vacio(mensaje: str) -> str:
 
 
 def leer_texto_opcional(mensaje: str) -> Optional[str]:
+    # Lee un texto opcional; devuelve None si se deja en blanco
     valor = input(mensaje).strip()
     return valor if valor else None
 
 
 def leer_entero(mensaje: str, minimo: int = 0, maximo: int = 2100) -> int:
+    # Solicita un número entero dentro del rango permitido
     while True:
         entrada = input(mensaje).strip()
         try:
@@ -324,6 +405,7 @@ def leer_entero(mensaje: str, minimo: int = 0, maximo: int = 2100) -> int:
 
 
 def leer_entero_opcional(mensaje: str, minimo: int = 1000, maximo: int = 2026) -> Optional[int]:
+    # Lee un entero opcional dentro de un rango; devuelve None si se deja vacío
     while True:
         entrada = input(mensaje).strip()
         if not entrada:
@@ -335,10 +417,11 @@ def leer_entero_opcional(mensaje: str, minimo: int = 1000, maximo: int = 2026) -
                 continue
             return numero
         except ValueError:
-            print("Error: Ingresa un número entero válido o deja vacío para mantener el valor actual.")
+            print("Error: Debes ingresar un número entero válido o deja vacío para mantener el valor actual.")
 
 
 def mostrar_libros(libros: List[Libro]) -> None:
+    # Imprime una tabla con los libros recibidos
     if not libros:
         print("\nNo se encontraron libros.")
         return
@@ -358,6 +441,7 @@ def mostrar_libros(libros: List[Libro]) -> None:
 
 
 def mostrar_historial_usuario(usuario: Usuario) -> None:
+    # Muestra los datos del usuario y su historial de préstamos
     print(f"\nUsuario: {usuario.nombre} (Doc: {usuario.documento})")
     print(f"Correo: {usuario.correo} | Contacto: {usuario.contacto}")
     if not usuario.historial:
@@ -375,11 +459,25 @@ def mostrar_historial_usuario(usuario: Usuario) -> None:
     print("-" * 86)
 
 
+def mostrar_resumen(gestor: GestorBiblioteca) -> None:
+    # Muestra en consola el resumen numérico de la biblioteca
+    datos = gestor.obtener_resumen()
+    print("\n=== RESUMEN DE LA BIBLIOTECA ===")
+    print(f"Total de libros:     {datos['total_libros']}")
+    print(f"Libros disponibles:  {datos['disponibles']}")
+    print(f"Libros prestados:     {datos['prestados']}")
+    print(f"Usuarios registrados:{datos['total_usuarios']}")
+    print(f"Préstamos activos:   {datos['prestamos_activos']}")
+
+
+# --- Menú interactivo ---
+
 def menu_principal() -> None:
+    # Ejecuta el bucle principal del menú de consola
     gestor = GestorBiblioteca()
 
     while True:
-        print("\n=== BIBLIOTECA PLUS (FASE 2 - PYTHON) ===")
+        print("\n=== BIBLIOTECA PLUS ===")
         print("1. Agregar libro")
         print("2. Buscar / filtrar libros")
         print("3. Listar catálogo completo")
@@ -390,8 +488,12 @@ def menu_principal() -> None:
         print("8. Prestar libro")
         print("9. Devolver libro")
         print("10. Guardar y salir")
+        print("11. Buscar por palabra clave")
+        print("12. Filtrar por rango de años")
+        print("13. Ordenar catálogo")
+        print("14. Resumen rápido de la biblioteca")
 
-        opcion = input("Selecciona una opción (1-10): ").strip()
+        opcion = input("Selecciona una opción (1-14): ").strip()
 
         if opcion == "1":
             isbn = leer_texto_no_vacio("ISBN / Código único: ")
@@ -501,9 +603,34 @@ def menu_principal() -> None:
             print("Datos guardados. ¡Hasta pronto!")
             break
 
+        elif opcion == "11":
+            palabra = leer_texto_no_vacio("Palabra clave: ")
+            mostrar_libros(gestor.buscar_por_palabra_clave(palabra))
+
+        elif opcion == "12":
+            anio_min = leer_entero("Año inicial: ", minimo=1000, maximo=2026)
+            anio_max = leer_entero("Año final: ", minimo=1000, maximo=2026)
+            mostrar_libros(gestor.filtrar_por_rango_anios(anio_min, anio_max))
+
+        elif opcion == "13":
+            print("Ordenar por: 1) título | 2) autor | 3) año | 4) estado")
+            c_op = input("Campo (1-4): ").strip()
+            campos = {"1": "titulo", "2": "autor", "3": "anio", "4": "estado"}
+            if c_op not in campos:
+                print("Campo no válido.")
+                continue
+            desc = input("¿Orden descendente? (s/n): ").strip().lower() == "s"
+            mostrar_libros(gestor.ordenar_catalogo(campos[c_op], descendente=desc))
+
+        elif opcion == "14":
+            mostrar_resumen(gestor)
+
         else:
-            print("Opción inválida. Elige un número del 1 al 10.")
+            print("Opción inválida. Elige un número del 1 al 14.")
 
 
+# --- Punto de entrada ---
+
+# Ejecuta el programa solo si este archivo es el script principal
 if __name__ == "__main__":
     menu_principal()
