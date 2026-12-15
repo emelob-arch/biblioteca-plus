@@ -1,15 +1,26 @@
 from dataclasses import dataclass, asdict, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+import hashlib
 import json
+import re
 from typing import Dict, List, Optional
 
-RUTA_DATOS = Path("biblioteca_datos.json")
+RUTA_DATOS = Path(__file__).resolve().with_name("biblioteca_datos.json")
+ANIO_MAXIMO_ENTREGA = 2026
 
 
 def fecha_actual_str() -> str:
     # Devuelve la fecha y hora actuales formateadas para registros
     return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def generar_hash_contrasena(contrasena: str) -> str:
+    return hashlib.sha256(contrasena.encode("utf-8")).hexdigest()
+
+
+def validar_correo(correo: str) -> bool:
+    return re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo.strip()) is not None
 
 
 # --- Modelos de datos ---
@@ -41,15 +52,26 @@ class Libro:
 
 @dataclass
 class RegistroPrestamo:
-    # Guarda un préstamo y su fecha de devolución (None si sigue activo)
+    # Guarda un préstamo y su fecha límite de devolución
     isbn: str
     titulo: str
     fecha_prestamo: str
     fecha_devolucion: Optional[str] = None
+    fecha_limite: Optional[str] = None
 
     @property
     def activo(self) -> bool:
         return self.fecha_devolucion is None
+
+    def vencido(self, ahora: Optional[datetime] = None) -> bool:
+        if not self.activo or not self.fecha_limite:
+            return False
+        referencia = ahora or datetime.now()
+        try:
+            limite = datetime.strptime(self.fecha_limite, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return False
+        return referencia > limite
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -57,26 +79,45 @@ class RegistroPrestamo:
     @classmethod
     def from_dict(cls, data: dict) -> "RegistroPrestamo":
         devolucion = data.get("fecha_devolucion")
+        limite = data.get("fecha_limite")
         return cls(
             isbn=str(data["isbn"]).strip(),
             titulo=str(data["titulo"]).strip(),
             fecha_prestamo=str(data["fecha_prestamo"]).strip(),
             fecha_devolucion=str(devolucion).strip() if devolucion else None,
+            fecha_limite=str(limite).strip() if limite else None,
         )
 
 
 @dataclass
 class Usuario:
-    # Representa un usuario y el historial de sus préstamos
+    # Representa a una persona y controla su acceso y penalizaciones
     documento: str
     nombre: str
     correo: str
     contacto: str
+    contrasena_hash: str
+    rol: str = "usuario"
     historial: List[RegistroPrestamo] = field(default_factory=list)
+    penalizacion_hasta: Optional[str] = None
 
     def prestamos_activos(self) -> List[RegistroPrestamo]:
-        # Retorna solo los préstamos aún no devueltos
         return [reg for reg in self.historial if reg.activo]
+
+    def es_administrador(self) -> bool:
+        return self.rol.lower() == "administrador"
+
+    def esta_penalizado(self, ahora: Optional[datetime] = None) -> bool:
+        if not self.penalizacion_hasta:
+            return False
+        try:
+            fin = datetime.strptime(self.penalizacion_hasta, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return False
+        return (ahora or datetime.now()) < fin
+
+    def verificar_contrasena(self, contrasena: str) -> bool:
+        return hashlib.sha256(contrasena.encode("utf-8")).hexdigest() == self.contrasena_hash
 
     def to_dict(self) -> dict:
         return {
@@ -84,7 +125,10 @@ class Usuario:
             "nombre": self.nombre,
             "correo": self.correo,
             "contacto": self.contacto,
+            "contrasena_hash": self.contrasena_hash,
+            "rol": self.rol,
             "historial": [reg.to_dict() for reg in self.historial],
+            "penalizacion_hasta": self.penalizacion_hasta,
         }
 
     @classmethod
@@ -95,12 +139,21 @@ class Usuario:
             for item in raw_historial
             if isinstance(item, dict)
         ]
+        hash_antiguo = data.get("contrasena_hash")
+        if not hash_antiguo:
+            hash_antiguo = generar_hash_contrasena(str(data.get("contrasena", "1234")))
         return cls(
             documento=str(data["documento"]).strip(),
             nombre=str(data["nombre"]).strip(),
             correo=str(data["correo"]).strip(),
             contacto=str(data["contacto"]).strip(),
+            contrasena_hash=str(hash_antiguo),
+            rol=str(data.get("rol", "usuario")).strip().lower(),
             historial=historial,
+            penalizacion_hasta=(
+                str(data["penalizacion_hasta"]).strip()
+                if data.get("penalizacion_hasta") else None
+            ),
         )
 
 
@@ -112,6 +165,7 @@ class GestorBiblioteca:
         self.archivo_datos = archivo_datos
         self.libros: List[Libro] = []
         self.usuarios: List[Usuario] = []
+        self.usuario_actual: Optional[Usuario] = None
         self.cargar_datos()
 
     def cargar_datos(self) -> None:
@@ -144,14 +198,20 @@ class GestorBiblioteca:
             self.libros = []
             self.usuarios = []
 
-    def guardar_datos(self) -> None:
+    def guardar_datos(self) -> bool:
         # Guarda el estado actual de libros y usuarios en disco
         payload: Dict[str, list] = {
             "libros": [libro.to_dict() for libro in self.libros],
             "usuarios": [usuario.to_dict() for usuario in self.usuarios],
         }
-        with self.archivo_datos.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        try:
+            self.archivo_datos.parent.mkdir(parents=True, exist_ok=True)
+            with self.archivo_datos.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            return True
+        except OSError as exc:
+            print(f"Error al guardar los datos: {exc}")
+            return False
 
     # -- Libros --
 
@@ -180,7 +240,13 @@ class GestorBiblioteca:
     def agregar_libro(
         self, isbn: str, titulo: str, autor: str, genero: str, anio: int
     ) -> bool:
-        # Registra un libro nuevo si el ISBN no está repetido
+        # Solo el administrador puede modificar el catálogo
+        if not self._administrador_autenticado():
+            return False
+        if not isbn.strip() or not titulo.strip() or not autor.strip() or not genero.strip():
+            return False
+        if anio < 1000 or anio > ANIO_MAXIMO_ENTREGA:
+            return False
         if self.buscar_libro_por_isbn(isbn) is not None:
             return False
         libro = Libro(
@@ -268,7 +334,11 @@ class GestorBiblioteca:
         genero: Optional[str] = None,
         anio: Optional[int] = None,
     ) -> bool:
-        # Actualiza únicamente los campos enviados y guarda los cambios
+        # Solo el administrador puede actualizar el catálogo
+        if not self._administrador_autenticado():
+            return False
+        if anio is not None and (anio < 1000 or anio > ANIO_MAXIMO_ENTREGA):
+            return False
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False
@@ -284,11 +354,13 @@ class GestorBiblioteca:
         return True
 
     def eliminar_libro(self, isbn: str) -> bool:
-        # Elimina un libro solo si existe y no está prestado
+        # Solo el administrador puede eliminar; no elimina libros prestados
+        if not self._administrador_autenticado():
+            return False
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False
-        if libro.estado == "Prestado":
+        if libro.estado.lower() == "prestado":
             return False
         self.libros.remove(libro)
         self.guardar_datos()
@@ -305,50 +377,116 @@ class GestorBiblioteca:
         return None
 
     def registrar_usuario(
-        self, documento: str, nombre: str, correo: str, contacto: str
+        self,
+        documento: str,
+        nombre: str,
+        correo: str,
+        contacto: str,
+        contrasena: str,
+        rol: str = "usuario",
     ) -> bool:
-        # Registra un usuario nuevo si no existe otro con el mismo documento
+        # Registra usuarios; solo permite crear un único administrador
+        documento = documento.strip()
+        nombre = nombre.strip()
+        correo = correo.strip()
+        contacto = contacto.strip()
+        rol = rol.strip().lower()
+        if not documento or not nombre or not contacto or len(contrasena) < 4:
+            return False
+        if not validar_correo(correo):
+            return False
+        if not contacto.isdigit():
+            return False
         if self.buscar_usuario_por_documento(documento) is not None:
             return False
+        if rol not in ("usuario", "administrador"):
+            return False
+        if rol == "administrador" and any(u.es_administrador() for u in self.usuarios):
+            return False
         usuario = Usuario(
-            documento=documento.strip(),
-            nombre=nombre.strip(),
-            correo=correo.strip(),
-            contacto=contacto.strip(),
+            documento=documento,
+            nombre=nombre,
+            correo=correo,
+            contacto=contacto,
+            contrasena_hash=generar_hash_contrasena(contrasena),
+            rol=rol,
             historial=[],
         )
         self.usuarios.append(usuario)
         self.guardar_datos()
         return True
 
+    def iniciar_sesion(self, documento: str, contrasena: str) -> tuple[bool, str]:
+        usuario = self.buscar_usuario_por_documento(documento)
+        if usuario is None:
+            return False, "No existe un usuario con ese documento."
+        if not usuario.verificar_contrasena(contrasena):
+            return False, "Contraseña incorrecta."
+        self.usuario_actual = usuario
+        self.actualizar_penalizaciones()
+        return True, usuario.nombre
+
+    def cerrar_sesion(self) -> None:
+        self.usuario_actual = None
+
+    def _administrador_autenticado(self) -> bool:
+        return self.usuario_actual is not None and self.usuario_actual.es_administrador()
+
+    def actualizar_penalizaciones(self) -> None:
+        ahora = datetime.now()
+        cambios = False
+        for usuario in self.usuarios:
+            if usuario.esta_penalizado(ahora):
+                continue
+            vencidos = [reg for reg in usuario.prestamos_activos() if reg.vencido(ahora)]
+            if vencidos:
+                usuario.penalizacion_hasta = (ahora + timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+                cambios = True
+        if cambios:
+            self.guardar_datos()
+
     # -- Préstamos y devoluciones --
 
     def prestar_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
-        # Asigna un libro disponible a un usuario y registra el préstamo
-        usuario = self.buscar_usuario_por_documento(documento)
-        if usuario is None:
-            return False, "No existe un usuario registrado con ese documento."
+        # Solo el usuario autenticado puede pedir un préstamo para sí mismo
+        if self.usuario_actual is None:
+            return False, "Debes iniciar sesión."
+        if self.usuario_actual.es_administrador():
+            return False, "El administrador no solicita préstamos."
+        if self.usuario_actual.documento.lower() != documento.strip().lower():
+            return False, "Solo puedes solicitar préstamos para tu propia cuenta."
+
+        usuario = self.usuario_actual
+        self.actualizar_penalizaciones()
+        if usuario.esta_penalizado():
+            return False, f"Tu cuenta está penalizada hasta {usuario.penalizacion_hasta}."
 
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False, "No existe un libro registrado con ese ISBN."
-
-        if libro.estado != "Disponible":
+        if libro.estado.lower() != "disponible":
             return False, f"El libro '{libro.titulo}' no está disponible (estado: {libro.estado})."
 
+        ahora = datetime.now()
         libro.estado = "Prestado"
         registro = RegistroPrestamo(
             isbn=libro.isbn,
             titulo=libro.titulo,
-            fecha_prestamo=fecha_actual_str(),
+            fecha_prestamo=ahora.strftime("%Y-%m-%d %H:%M"),
             fecha_devolucion=None,
+            fecha_limite=(ahora + timedelta(days=14)).strftime("%Y-%m-%d %H:%M"),
         )
         usuario.historial.append(registro)
         self.guardar_datos()
-        return True, f"Préstamo registrado: '{libro.titulo}' asignado a {usuario.nombre}."
+        return True, f"Préstamo registrado: '{libro.titulo}'. Fecha límite: {registro.fecha_limite}."
 
     def devolver_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
-        # Cierra el préstamo activo del usuario y marca el libro como disponible
+        # El administrador puede gestionar devoluciones; un usuario solo las suyas
+        if self.usuario_actual is None:
+            return False, "Debes iniciar sesión."
+        if not self.usuario_actual.es_administrador() and self.usuario_actual.documento.lower() != documento.strip().lower():
+            return False, "Solo puedes devolver préstamos de tu propia cuenta."
+
         usuario = self.buscar_usuario_por_documento(documento)
         if usuario is None:
             return False, "No existe un usuario registrado con ese documento."
@@ -356,6 +494,8 @@ class GestorBiblioteca:
         libro = self.buscar_libro_por_isbn(isbn)
         if libro is None:
             return False, "No existe un libro registrado con ese ISBN."
+        if libro.estado.lower() != "prestado":
+            return False, f"El libro '{libro.titulo}' no figura como prestado."
 
         isbn_limpio = libro.isbn.lower()
         prestamo_activo: Optional[RegistroPrestamo] = None
@@ -367,6 +507,9 @@ class GestorBiblioteca:
         if prestamo_activo is None:
             return False, "Este usuario no tiene un préstamo activo registrado para ese ISBN."
 
+        ahora = datetime.now()
+        if prestamo_activo.vencido(ahora):
+            usuario.penalizacion_hasta = (ahora + timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
         prestamo_activo.fecha_devolucion = fecha_actual_str()
         libro.estado = "Disponible"
         self.guardar_datos()
@@ -404,7 +547,7 @@ def leer_entero(mensaje: str, minimo: int = 0, maximo: int = 2100) -> int:
             print("Error: Debes ingresar un número entero válido.")
 
 
-def leer_entero_opcional(mensaje: str, minimo: int = 1000, maximo: int = 2026) -> Optional[int]:
+def leer_entero_opcional(mensaje: str, minimo: int = 1000, maximo: int = ANIO_MAXIMO_ENTREGA) -> Optional[int]:
     # Lee un entero opcional dentro de un rango; devuelve None si se deja vacío
     while True:
         entrada = input(mensaje).strip()
@@ -473,160 +616,181 @@ def mostrar_resumen(gestor: GestorBiblioteca) -> None:
 # --- Menú interactivo ---
 
 def menu_principal() -> None:
-    # Ejecuta el bucle principal del menú de consola
     gestor = GestorBiblioteca()
 
+    if not any(usuario.es_administrador() for usuario in gestor.usuarios):
+        print("\n=== CONFIGURACIÓN INICIAL ===")
+        print("Crea la única cuenta administradora.")
+        documento = leer_texto_no_vacio("Documento del administrador: ")
+        nombre = leer_texto_no_vacio("Nombre del administrador: ")
+        correo = leer_texto_no_vacio("Correo del administrador: ")
+        contacto = leer_texto_no_vacio("Número de contacto: ")
+        contrasena = leer_texto_no_vacio("Contraseña (mínimo 4 caracteres): ")
+        if not gestor.registrar_usuario(
+            documento, nombre, correo, contacto, contrasena, rol="administrador"
+        ):
+            print("No fue posible crear el administrador. Verifica los datos e inicia nuevamente.")
+            return
+        print("Administrador creado correctamente.")
+
     while True:
-        print("\n=== BIBLIOTECA PLUS ===")
-        print("1. Agregar libro")
-        print("2. Buscar / filtrar libros")
-        print("3. Listar catálogo completo")
-        print("4. Actualizar libro por ISBN")
-        print("5. Eliminar libro por ISBN")
-        print("6. Registrar usuario")
-        print("7. Consultar historial de usuario")
-        print("8. Prestar libro")
-        print("9. Devolver libro")
-        print("10. Guardar y salir")
-        print("11. Buscar por palabra clave")
-        print("12. Filtrar por rango de años")
-        print("13. Ordenar catálogo")
-        print("14. Resumen rápido de la biblioteca")
+        if gestor.usuario_actual is None:
+            print("\n=== BIBLIOTECA PLUS ===")
+            print("1. Iniciar sesión")
+            print("2. Registrar usuario")
+            print("3. Salir")
+            opcion = input("Selecciona una opción (1-3): ").strip()
 
-        opcion = input("Selecciona una opción (1-14): ").strip()
+            if opcion == "1":
+                documento = leer_texto_no_vacio("Documento: ")
+                contrasena = leer_texto_no_vacio("Contraseña: ")
+                ok, mensaje = gestor.iniciar_sesion(documento, contrasena)
+                print(("Bienvenido/a, " if ok else "Error: ") + mensaje)
 
-        if opcion == "1":
-            isbn = leer_texto_no_vacio("ISBN / Código único: ")
-            titulo = leer_texto_no_vacio("Título: ")
-            autor = leer_texto_no_vacio("Autor: ")
-            genero = leer_texto_no_vacio("Género: ")
-            anio = leer_entero("Año de publicación: ", minimo=1000, maximo=2026)
+            elif opcion == "2":
+                documento = leer_texto_no_vacio("Documento: ")
+                nombre = leer_texto_no_vacio("Nombre completo: ")
+                correo = leer_texto_no_vacio("Correo electrónico: ")
+                contacto = leer_texto_no_vacio("Número de contacto: ")
+                contrasena = leer_texto_no_vacio("Contraseña (mínimo 4 caracteres): ")
+                if gestor.registrar_usuario(documento, nombre, correo, contacto, contrasena):
+                    print("Usuario registrado correctamente. Ya puedes iniciar sesión.")
+                else:
+                    print("Error: datos inválidos, documento repetido o contraseña demasiado corta.")
 
-            if gestor.agregar_libro(isbn, titulo, autor, genero, anio):
-                print("Libro agregado y guardado.")
+            elif opcion == "3":
+                gestor.guardar_datos()
+                print("Datos guardados. ¡Hasta pronto!")
+                break
             else:
-                print("Error: Ya existe un libro con ese ISBN.")
+                print("Opción inválida.")
+            continue
 
-        elif opcion == "2":
-            print("\nBuscar / filtrar por:")
-            print("a) ISBN exacto")
-            print("b) Título (parcial)")
-            print("c) Autor (parcial)")
-            print("d) Género (parcial)")
-            print("e) Estado (Disponible / Prestado)")
-            sub = input("Elige (a-e): ").strip().lower()
+        usuario = gestor.usuario_actual
+        if usuario.es_administrador():
+            print("\n=== MENÚ ADMINISTRADOR ===")
+            print("1. Agregar libro")
+            print("2. Buscar libros")
+            print("3. Listar catálogo")
+            print("4. Actualizar libro")
+            print("5. Eliminar libro")
+            print("6. Registrar devolución")
+            print("7. Consultar usuario")
+            print("8. Buscar por palabra clave")
+            print("9. Filtrar por años")
+            print("10. Ordenar catálogo")
+            print("11. Resumen")
+            print("12. Cerrar sesión")
+            opcion = input("Selecciona una opción (1-12): ").strip()
 
-            mapa = {
-                "a": "isbn",
-                "b": "titulo",
-                "c": "autor",
-                "d": "genero",
-                "e": "estado",
-            }
-            if sub not in mapa:
-                print("Opción no válida.")
-                continue
+            if opcion == "1":
+                isbn = leer_texto_no_vacio("ISBN / Código único: ")
+                titulo = leer_texto_no_vacio("Título: ")
+                autor = leer_texto_no_vacio("Autor: ")
+                genero = leer_texto_no_vacio("Género: ")
+                anio = leer_entero("Año de publicación: ", minimo=1000, maximo=ANIO_MAXIMO_ENTREGA)
+                print("Libro agregado." if gestor.agregar_libro(isbn, titulo, autor, genero, anio)
+                      else "Error: datos inválidos o ISBN repetido.")
 
-            termino = leer_texto_no_vacio("Ingresa el valor a buscar: ")
-            encontrados = gestor.buscar_libros(mapa[sub], termino)
-            mostrar_libros(encontrados)
+            elif opcion in ("2", "8"):
+                if opcion == "2":
+                    print("Buscar por: isbn / titulo / autor / genero / estado")
+                    criterio = leer_texto_no_vacio("Criterio: ").strip().lower()
+                    termino = leer_texto_no_vacio("Término: ")
+                    mostrar_libros(gestor.buscar_libros(criterio, termino))
+                else:
+                    mostrar_libros(gestor.buscar_por_palabra_clave(leer_texto_no_vacio("Palabra clave: ")))
 
-        elif opcion == "3":
-            mostrar_libros(gestor.libros)
+            elif opcion == "3":
+                mostrar_libros(gestor.libros)
 
-        elif opcion == "4":
-            isbn = leer_texto_no_vacio("ISBN del libro a actualizar: ")
-            if gestor.buscar_libro_por_isbn(isbn) is None:
-                print("No se encontró ningún libro con ese ISBN.")
-                continue
+            elif opcion == "4":
+                isbn = leer_texto_no_vacio("ISBN del libro: ")
+                if gestor.buscar_libro_por_isbn(isbn) is None:
+                    print("No se encontró el libro.")
+                    continue
+                nuevo_titulo = leer_texto_opcional("Nuevo título: ")
+                nuevo_autor = leer_texto_opcional("Nuevo autor: ")
+                nuevo_genero = leer_texto_opcional("Nuevo género: ")
+                nuevo_anio = leer_entero_opcional(f"Nuevo año (1000-{ANIO_MAXIMO_ENTREGA}): ")
+                print("Libro actualizado." if gestor.actualizar_libro(
+                    isbn, nuevo_titulo, nuevo_autor, nuevo_genero, nuevo_anio
+                ) else "No fue posible actualizar el libro.")
 
-            print("Deja en blanco los campos que no quieras modificar:")
-            nuevo_titulo = leer_texto_opcional("Nuevo título: ")
-            nuevo_autor = leer_texto_opcional("Nuevo autor: ")
-            nuevo_genero = leer_texto_opcional("Nuevo género: ")
-            nuevo_anio = leer_entero_opcional("Nuevo año (1000-2026): ")
+            elif opcion == "5":
+                isbn = leer_texto_no_vacio("ISBN del libro: ")
+                libro = gestor.buscar_libro_por_isbn(isbn)
+                if libro is None:
+                    print("No se encontró el libro.")
+                elif libro.estado.lower() == "prestado":
+                    print("No se puede eliminar un libro prestado.")
+                elif gestor.eliminar_libro(isbn):
+                    print("Libro eliminado.")
 
-            if gestor.actualizar_libro(
-                isbn,
-                titulo=nuevo_titulo,
-                autor=nuevo_autor,
-                genero=nuevo_genero,
-                anio=nuevo_anio,
-            ):
-                print("Libro actualizado.")
+            elif opcion == "6":
+                documento = leer_texto_no_vacio("Documento del usuario: ")
+                isbn = leer_texto_no_vacio("ISBN del libro: ")
+                ok, mensaje = gestor.devolver_libro(documento, isbn)
+                print(("Éxito: " if ok else "Error: ") + mensaje)
+
+            elif opcion == "7":
+                documento = leer_texto_no_vacio("Documento del usuario: ")
+                encontrado = gestor.buscar_usuario_por_documento(documento)
+                if encontrado is None:
+                    print("No se encontró el usuario.")
+                else:
+                    mostrar_historial_usuario(encontrado)
+
+            elif opcion == "9":
+                anio_min = leer_entero("Año inicial: ", 1000, ANIO_MAXIMO_ENTREGA)
+                anio_max = leer_entero("Año final: ", 1000, ANIO_MAXIMO_ENTREGA)
+                mostrar_libros(gestor.filtrar_por_rango_anios(anio_min, anio_max))
+
+            elif opcion == "10":
+                print("Ordenar por: titulo / autor / anio / estado")
+                campo = leer_texto_no_vacio("Campo: ").lower()
+                descendente = input("¿Descendente? (s/n): ").strip().lower() == "s"
+                mostrar_libros(gestor.ordenar_catalogo(campo, descendente))
+
+            elif opcion == "11":
+                mostrar_resumen(gestor)
+
+            elif opcion == "12":
+                gestor.cerrar_sesion()
             else:
-                print("No fue posible actualizar el libro.")
-
-        elif opcion == "5":
-            isbn = leer_texto_no_vacio("ISBN del libro a eliminar: ")
-            libro = gestor.buscar_libro_por_isbn(isbn)
-            if libro is None:
-                print("No se encontró ningún libro con ese ISBN.")
-            elif libro.estado == "Prestado":
-                print("No se puede eliminar un libro que actualmente está Prestado.")
-            elif gestor.eliminar_libro(isbn):
-                print("Libro eliminado del catálogo.")
-
-        elif opcion == "6":
-            documento = leer_texto_no_vacio("ID / Documento del usuario: ")
-            nombre = leer_texto_no_vacio("Nombre completo: ")
-            correo = leer_texto_no_vacio("Correo electrónico: ")
-            contacto = leer_texto_no_vacio("Número de contacto: ")
-
-            if gestor.registrar_usuario(documento, nombre, correo, contacto):
-                print("Usuario registrado correctamente.")
-            else:
-                print("Error: Ya existe un usuario con ese documento.")
-
-        elif opcion == "7":
-            documento = leer_texto_no_vacio("Documento del usuario: ")
-            usuario = gestor.buscar_usuario_por_documento(documento)
-            if usuario is None:
-                print("No se encontró ningún usuario con ese documento.")
-            else:
-                mostrar_historial_usuario(usuario)
-
-        elif opcion == "8":
-            documento = leer_texto_no_vacio("Documento del usuario: ")
-            isbn = leer_texto_no_vacio("ISBN del libro a prestar: ")
-            ok, mensaje = gestor.prestar_libro(documento, isbn)
-            print(("Éxito: " if ok else "Error: ") + mensaje)
-
-        elif opcion == "9":
-            documento = leer_texto_no_vacio("Documento del usuario: ")
-            isbn = leer_texto_no_vacio("ISBN del libro a devolver: ")
-            ok, mensaje = gestor.devolver_libro(documento, isbn)
-            print(("Éxito: " if ok else "Error: ") + mensaje)
-
-        elif opcion == "10":
-            gestor.guardar_datos()
-            print("Datos guardados. ¡Hasta pronto!")
-            break
-
-        elif opcion == "11":
-            palabra = leer_texto_no_vacio("Palabra clave: ")
-            mostrar_libros(gestor.buscar_por_palabra_clave(palabra))
-
-        elif opcion == "12":
-            anio_min = leer_entero("Año inicial: ", minimo=1000, maximo=2026)
-            anio_max = leer_entero("Año final: ", minimo=1000, maximo=2026)
-            mostrar_libros(gestor.filtrar_por_rango_anios(anio_min, anio_max))
-
-        elif opcion == "13":
-            print("Ordenar por: 1) título | 2) autor | 3) año | 4) estado")
-            c_op = input("Campo (1-4): ").strip()
-            campos = {"1": "titulo", "2": "autor", "3": "anio", "4": "estado"}
-            if c_op not in campos:
-                print("Campo no válido.")
-                continue
-            desc = input("¿Orden descendente? (s/n): ").strip().lower() == "s"
-            mostrar_libros(gestor.ordenar_catalogo(campos[c_op], descendente=desc))
-
-        elif opcion == "14":
-            mostrar_resumen(gestor)
+                print("Opción inválida.")
 
         else:
-            print("Opción inválida. Elige un número del 1 al 14.")
+            print("\n=== MENÚ DE USUARIO ===")
+            print("1. Ver catálogo")
+            print("2. Buscar libro")
+            print("3. Solicitar préstamo")
+            print("4. Devolver préstamo")
+            print("5. Ver mi estado")
+            print("6. Cerrar sesión")
+            opcion = input("Selecciona una opción (1-6): ").strip()
+
+            if opcion == "1":
+                mostrar_libros(gestor.libros)
+            elif opcion == "2":
+                palabra = leer_texto_no_vacio("Palabra clave: ")
+                mostrar_libros(gestor.buscar_por_palabra_clave(palabra))
+            elif opcion == "3":
+                ok, mensaje = gestor.prestar_libro(usuario.documento, leer_texto_no_vacio("ISBN: "))
+                print(("Éxito: " if ok else "Error: ") + mensaje)
+            elif opcion == "4":
+                ok, mensaje = gestor.devolver_libro(usuario.documento, leer_texto_no_vacio("ISBN: "))
+                print(("Éxito: " if ok else "Error: ") + mensaje)
+            elif opcion == "5":
+                mostrar_historial_usuario(usuario)
+                if usuario.esta_penalizado():
+                    print(f"Estado: PENALIZADO hasta {usuario.penalizacion_hasta}")
+                else:
+                    print("Estado: Sin penalizaciones activas")
+            elif opcion == "6":
+                gestor.cerrar_sesion()
+            else:
+                print("Opción inválida.")
 
 
 # --- Punto de entrada ---
