@@ -16,10 +16,12 @@ def fecha_actual_str() -> str:
 
 
 def generar_hash_contrasena(contrasena: str) -> str:
+    # Genera el hash SHA-256 de una contraseña en texto plano
     return hashlib.sha256(contrasena.encode("utf-8")).hexdigest()
 
 
 def validar_correo(correo: str) -> bool:
+    # Verifica un formato básico de correo electrónico
     return re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo.strip()) is not None
 
 
@@ -64,6 +66,7 @@ class RegistroPrestamo:
         return self.fecha_devolucion is None
 
     def vencido(self, ahora: Optional[datetime] = None) -> bool:
+        # Indica si un préstamo activo superó su fecha límite
         if not self.activo or not self.fecha_limite:
             return False
         referencia = ahora or datetime.now()
@@ -102,12 +105,14 @@ class Usuario:
     penalizacion_hasta: Optional[str] = None
 
     def prestamos_activos(self) -> List[RegistroPrestamo]:
+        # Retorna los préstamos vigentes del usuario
         return [reg for reg in self.historial if reg.activo]
 
     def es_administrador(self) -> bool:
         return self.rol.lower() == "administrador"
 
     def esta_penalizado(self, ahora: Optional[datetime] = None) -> bool:
+        # Verifica si el usuario sigue bajo penalización temporal
         if not self.penalizacion_hasta:
             return False
         try:
@@ -160,19 +165,32 @@ class Usuario:
 # --- Gestor principal ---
 
 class GestorBiblioteca:
-    # Administra libros, usuarios, préstamos y persistencia en JSON
+    # Administra libros, usuarios, préstamos, matriz de movimientos y persistencia
     def __init__(self, archivo_datos: Path = RUTA_DATOS) -> None:
         self.archivo_datos = archivo_datos
         self.libros: List[Libro] = []
         self.usuarios: List[Usuario] = []
+        # Matriz de movimientos: cada fila es [fecha, documento, isbn, accion]
+        self.matriz_movimientos: List[List[str]] = []
         self.usuario_actual: Optional[Usuario] = None
         self.cargar_datos()
 
+    def registrar_movimiento(self, documento: str, isbn: str, accion: str, fecha: Optional[str] = None) -> None:
+        # Agrega una fila a la matriz de movimientos
+        fila = [
+            fecha or fecha_actual_str(),
+            documento.strip(),
+            isbn.strip(),
+            accion.strip(),
+        ]
+        self.matriz_movimientos.append(fila)
+
     def cargar_datos(self) -> None:
-        # Carga libros y usuarios desde JSON; inicia vacío si no existe o falla
+        # Carga libros, usuarios y matriz de movimientos desde JSON
         if not self.archivo_datos.exists():
             self.libros = []
             self.usuarios = []
+            self.matriz_movimientos = []
             return
 
         try:
@@ -184,12 +202,22 @@ class GestorBiblioteca:
 
             raw_libros = contenido.get("libros", [])
             raw_usuarios = contenido.get("usuarios", [])
+            raw_movimientos = contenido.get("movimientos", [])
 
             if not isinstance(raw_libros, list) or not isinstance(raw_usuarios, list):
                 raise ValueError("Las secciones 'libros' y 'usuarios' deben ser listas.")
 
             self.libros = [Libro.from_dict(item) for item in raw_libros]
             self.usuarios = [Usuario.from_dict(item) for item in raw_usuarios]
+
+            if isinstance(raw_movimientos, list):
+                self.matriz_movimientos = [
+                    [str(celda) for celda in fila]
+                    for fila in raw_movimientos
+                    if isinstance(fila, list) and len(fila) == 4
+                ]
+            else:
+                self.matriz_movimientos = []
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             print(
                 "Advertencia: El archivo de datos no existía o estaba corrupto. "
@@ -197,12 +225,14 @@ class GestorBiblioteca:
             )
             self.libros = []
             self.usuarios = []
+            self.matriz_movimientos = []
 
     def guardar_datos(self) -> bool:
-        # Guarda el estado actual de libros y usuarios en disco
+        # Guarda libros, usuarios y matriz de movimientos en disco
         payload: Dict[str, list] = {
             "libros": [libro.to_dict() for libro in self.libros],
             "usuarios": [usuario.to_dict() for usuario in self.usuarios],
+            "movimientos": self.matriz_movimientos,
         }
         try:
             self.archivo_datos.parent.mkdir(parents=True, exist_ok=True)
@@ -417,6 +447,7 @@ class GestorBiblioteca:
         return True
 
     def iniciar_sesion(self, documento: str, contrasena: str) -> tuple[bool, str]:
+        # Valida credenciales, activa la sesión y revisa penalizaciones vencidas
         usuario = self.buscar_usuario_por_documento(documento)
         if usuario is None:
             return False, "No existe un usuario con ese documento."
@@ -427,12 +458,15 @@ class GestorBiblioteca:
         return True, usuario.nombre
 
     def cerrar_sesion(self) -> None:
+        # Cierra la sesión activa
         self.usuario_actual = None
 
     def _administrador_autenticado(self) -> bool:
+        # Verifica si el usuario actual tiene rol de administrador
         return self.usuario_actual is not None and self.usuario_actual.es_administrador()
 
     def actualizar_penalizaciones(self) -> None:
+        # Aplica penalización de 7 días si existen préstamos activos vencidos
         ahora = datetime.now()
         cambios = False
         for usuario in self.usuarios:
@@ -448,7 +482,7 @@ class GestorBiblioteca:
     # -- Préstamos y devoluciones --
 
     def prestar_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
-        # Solo el usuario autenticado puede pedir un préstamo para sí mismo
+        # Registra un préstamo con plazo de 14 días y lo anota en la matriz
         if self.usuario_actual is None:
             return False, "Debes iniciar sesión."
         if self.usuario_actual.es_administrador():
@@ -468,20 +502,22 @@ class GestorBiblioteca:
             return False, f"El libro '{libro.titulo}' no está disponible (estado: {libro.estado})."
 
         ahora = datetime.now()
+        fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
         libro.estado = "Prestado"
         registro = RegistroPrestamo(
             isbn=libro.isbn,
             titulo=libro.titulo,
-            fecha_prestamo=ahora.strftime("%Y-%m-%d %H:%M"),
+            fecha_prestamo=fecha_str,
             fecha_devolucion=None,
             fecha_limite=(ahora + timedelta(days=14)).strftime("%Y-%m-%d %H:%M"),
         )
         usuario.historial.append(registro)
+        self.registrar_movimiento(usuario.documento, libro.isbn, "PRESTAMO", fecha_str)
         self.guardar_datos()
         return True, f"Préstamo registrado: '{libro.titulo}'. Fecha límite: {registro.fecha_limite}."
 
     def devolver_libro(self, documento: str, isbn: str) -> tuple[bool, str]:
-        # El administrador puede gestionar devoluciones; un usuario solo las suyas
+        # Cierra el préstamo activo, aplica penalización si hubo retraso y actualiza la matriz
         if self.usuario_actual is None:
             return False, "Debes iniciar sesión."
         if not self.usuario_actual.es_administrador() and self.usuario_actual.documento.lower() != documento.strip().lower():
@@ -508,10 +544,12 @@ class GestorBiblioteca:
             return False, "Este usuario no tiene un préstamo activo registrado para ese ISBN."
 
         ahora = datetime.now()
+        fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
         if prestamo_activo.vencido(ahora):
             usuario.penalizacion_hasta = (ahora + timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
-        prestamo_activo.fecha_devolucion = fecha_actual_str()
+        prestamo_activo.fecha_devolucion = fecha_str
         libro.estado = "Disponible"
+        self.registrar_movimiento(usuario.documento, libro.isbn, "DEVOLUCION", fecha_str)
         self.guardar_datos()
         return True, f"Devolución registrada: '{libro.titulo}' ahora está Disponible."
 
@@ -602,6 +640,21 @@ def mostrar_historial_usuario(usuario: Usuario) -> None:
     print("-" * 86)
 
 
+def mostrar_matriz_movimientos(matriz: List[List[str]]) -> None:
+    # Imprime las filas de la matriz de movimientos en formato de tabla
+    if not matriz:
+        print("\nNo hay movimientos registrados en la matriz.")
+        return
+
+    print("\n" + "-" * 72)
+    print(f"{'Fecha':<16} | {'Documento':<14} | {'ISBN':<16} | {'Acción':<14}")
+    print("-" * 72)
+    for fila in matriz:
+        fecha, doc, isbn, accion = fila
+        print(f"{fecha:<16} | {doc:<14} | {isbn:<16} | {accion:<14}")
+    print("-" * 72)
+
+
 def mostrar_resumen(gestor: GestorBiblioteca) -> None:
     # Muestra en consola el resumen numérico de la biblioteca
     datos = gestor.obtener_resumen()
@@ -616,6 +669,7 @@ def mostrar_resumen(gestor: GestorBiblioteca) -> None:
 # --- Menú interactivo ---
 
 def menu_principal() -> None:
+    # Gestiona el flujo de sesión y los menús de administrador y usuario
     gestor = GestorBiblioteca()
 
     if not any(usuario.es_administrador() for usuario in gestor.usuarios):
@@ -634,6 +688,7 @@ def menu_principal() -> None:
         print("Administrador creado correctamente.")
 
     while True:
+        # Menú de acceso cuando no hay sesión iniciada
         if gestor.usuario_actual is None:
             print("\n=== BIBLIOTECA PLUS ===")
             print("1. Iniciar sesión")
@@ -668,6 +723,7 @@ def menu_principal() -> None:
 
         usuario = gestor.usuario_actual
         if usuario.es_administrador():
+            # Menú exclusivo para el administrador
             print("\n=== MENÚ ADMINISTRADOR ===")
             print("1. Agregar libro")
             print("2. Buscar libros")
@@ -680,8 +736,9 @@ def menu_principal() -> None:
             print("9. Filtrar por años")
             print("10. Ordenar catálogo")
             print("11. Resumen")
-            print("12. Cerrar sesión")
-            opcion = input("Selecciona una opción (1-12): ").strip()
+            print("12. Ver matriz de movimientos")
+            print("13. Cerrar sesión")
+            opcion = input("Selecciona una opción (1-13): ").strip()
 
             if opcion == "1":
                 isbn = leer_texto_no_vacio("ISBN / Código único: ")
@@ -756,11 +813,15 @@ def menu_principal() -> None:
                 mostrar_resumen(gestor)
 
             elif opcion == "12":
+                mostrar_matriz_movimientos(gestor.matriz_movimientos)
+
+            elif opcion == "13":
                 gestor.cerrar_sesion()
             else:
                 print("Opción inválida.")
 
         else:
+            # Menú para usuarios estándar
             print("\n=== MENÚ DE USUARIO ===")
             print("1. Ver catálogo")
             print("2. Buscar libro")
@@ -793,8 +854,8 @@ def menu_principal() -> None:
                 print("Opción inválida.")
 
 
-# --- Punto de entrada ---
+# --- Cierre y punto de entrada ---
 
-# Ejecuta el programa solo si este archivo es el script principal
+# Inicia el programa únicamente cuando se ejecuta este archivo directamente
 if __name__ == "__main__":
     menu_principal()

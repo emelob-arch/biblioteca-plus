@@ -1,0 +1,18 @@
+NOMBRE DEL PROYECTO: 
+Biblioteca Plus
+
+DESCRIPCIÓN
+Sistema de gestión de biblioteca por consola desarrollado en Python. Administra el catálogo de libros, las cuentas de usuarios, los préstamos y devoluciones con fechas límite y penalizaciones automáticas, una matriz de movimientos y la persistencia de datos en formato JSON.
+
+FUNCIONALIDADES DESARROLLADAS
+- Configuración inicial y control de acceso: creación de una única cuenta administradora al iniciar sin datos previos, registro de usuarios estándar con validación de correo y contacto numérico, inicio y cierre de sesión, y contraseñas almacenadas con hash SHA-256.
+- Gestión del catálogo (administrador): agregar, actualizar y eliminar libros (sin permitir eliminar libros prestados), listar catálogo y consultar un resumen general de libros, usuarios y préstamos activos.
+- Búsqueda, filtrado y ordenamiento: búsqueda binaria recursiva por ISBN (_buscar_isbn_recursivo), búsqueda por criterio (ISBN, título, autor, género o estado), búsqueda por palabra clave en campos textuales, filtrado por rango de años y ordenamiento ascendente o descendente por título, autor, año o estado.
+- Préstamos, devoluciones y penalizaciones: solicitud de préstamos con plazo de 14 días, registro de devoluciones (por el usuario en su cuenta o por el administrador) y aplicación automática de penalizaciones de 7 días ante préstamos vencidos o devueltos fuera de plazo.
+- Matriz de movimientos: registro en una estructura de listas anidadas ([fecha, documento, isbn, accion]) para préstamos y devoluciones, consultable desde el menú de administrador.
+- Persistencia en archivos JSON: lectura y escritura automática en biblioteca_datos.json junto al script, con validación de estructura y manejo de archivos inexistentes o corruptos.
+
+INTEGRANTES
+- Edwar Santiago Melo Bonilla — emelob@unal.edu.co
+- Miguel Esteban Peña Gonzáles — mipenago@unal.edu.co - Correo personal: penagonzalezmiguelesteban@gmail.com
+- Mariana Añasco Males — manascom@unal.edu.co

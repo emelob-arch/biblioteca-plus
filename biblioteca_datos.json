@@ -1,0 +1,64 @@
+{
+  "libros": [
+    {
+      "isbn": "978-01",
+      "titulo": "Cien años de soledad",
+      "autor": "Gabriel Garcia Marquez",
+      "genero": "Novela",
+      "anio": 1967,
+      "estado": "Disponible"
+    },
+    {
+      "isbn": "978-02",
+      "titulo": "1984",
+      "autor": "George Orwell",
+      "genero": "Distopía",
+      "anio": 1949,
+      "estado": "Disponible"
+    }
+  ],
+  "usuarios": [
+    {
+      "documento": "1001",
+      "nombre": "Admin Biblioteca",
+      "correo": "admin@biblioteca.com",
+      "contacto": "3104265872",
+      "contrasena_hash": "240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9",
+      "rol": "administrador",
+      "historial": [],
+      "penalizacion_hasta": null
+    },
+    {
+      "documento": "2002",
+      "nombre": "Laura Gómez",
+      "correo": "laura@correo.com",
+      "contacto": "3207654718",
+      "contrasena_hash": "e606e38b0d8c19b24cf0ee3808183162ea7cd63ff7912dbb22b5e803286b4446",
+      "rol": "usuario",
+      "historial": [
+        {
+          "isbn": "978-01",
+          "titulo": "Cien años de soledad",
+          "fecha_prestamo": "2026-12-15 18:15",
+          "fecha_devolucion": "2026-12-15 18:19",
+          "fecha_limite": "2026-12-29 18:15"
+        }
+      ],
+      "penalizacion_hasta": null
+    }
+  ],
+  "movimientos": [
+    [
+      "2026-12-15 18:15",
+      "2002",
+      "978-01",
+      "PRESTAMO"
+    ],
+    [
+      "2026-12-15 18:19",
+      "2002",
+      "978-01",
+      "DEVOLUCION"
+    ]
+  ]
+}
